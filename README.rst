@@ -55,6 +55,39 @@ aiosqlite also replicates most of the advanced features of ``sqlite3``:
         assert db.total_changes > 0
 
 
+Restricted read scopes
+----------------------
+
+For report or user-supplied SQL that may only touch a fixed set of tables,
+``Connection.read_scope()`` provides an async context manager that checks
+every query against a case-sensitive allowlist of ordinary ``main`` tables.
+Queries run on the same connection, so they can see writes the application
+has made but not yet committed:
+
+.. code-block:: python
+
+    async with aiosqlite.connect("report.db") as db:
+        async with db.read_scope(tables=("orders", "customers")) as reader:
+            cursor = await reader.execute(
+                "SELECT o.id, c.name "
+                "FROM orders AS o JOIN customers AS c ON c.id = o.customer_id "
+                "WHERE o.status = ?",
+                parameters=("paid",),
+            )
+            async for row in cursor:
+                ...
+
+Only a single ``SELECT`` is allowed; placeholders and ordinary joins work
+as usual.  System catalogs, views, virtual tables, temporary tables,
+attached databases, function calls, and all non-``SELECT`` statements raise
+``PermissionError`` without writing.  The authorizer set via
+``db.set_authorizer()`` is composed with the scope's restrictions, so its
+denials and masks still apply.  The cursor snapshots the result at execution
+time and keeps reading the same rows even if the connection later writes,
+rolls back, or changes its authorizer.  See ``docs/api.rst`` for the full
+contract.
+
+
 Install
 -------
 

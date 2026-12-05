@@ -18,6 +18,7 @@ from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .scope import ReadScope
 
 __all__ = ["connect", "Connection", "Cursor"]
 
@@ -88,6 +89,9 @@ class Connection:
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
+        # Most recent authorizer installed through set_authorizer(); scope
+        # queries compose their own gate with this callback per execution.
+        self._authorizer: Optional[AuthorizerCallback] = None
 
         if loop is not None:
             warn(
@@ -370,6 +374,54 @@ class Connection:
             Pass ``None`` to remove the authorizer.
         """
         await self._execute(self._conn.set_authorizer, authorizer_callback)
+        self._authorizer = authorizer_callback
+
+    def read_scope(self, tables: tuple[str, ...]) -> ReadScope:
+        """
+        Create a restricted read scope for report-style SQL.
+
+        The returned object is an async context manager.  When the scope is
+        created the given ``tables`` tuple is validated and frozen as the fixed
+        allowlist; every query executed through the scope's reader is a single
+        ``SELECT`` that may only read ordinary user tables in the ``main``
+        schema whose actual SQLite names match the allowlist exactly
+        (case-sensitively).
+
+        System catalogs, views, virtual tables, temporary tables, attached
+        databases, function calls and any non-SELECT operation are rejected
+        with :class:`PermissionError` before the database can change.  The
+        authorizer currently installed with :meth:`set_authorizer` is composed
+        with the scope's own restrictions, so its denials and masks continue
+        to apply and its denials still raise ``sqlite3`` exceptions.  Other
+        SQL errors propagate unchanged from ``sqlite3``.
+
+        The scope's cursor snapshots the transaction view at query execution
+        time; later writes, rollbacks or authorizer changes on the ordinary
+        connection do not affect rows already handed out.  The ordinary
+        connection and multiple scopes may be used concurrently and
+        interleaved without waiting for a scope to exit.
+
+        Example::
+
+            async with db.read_scope(tables=("orders", "customers")) as reader:
+                cursor = await reader.execute(
+                    "SELECT o.id, c.name "
+                    "FROM orders AS o "
+                    "JOIN customers AS c ON c.id = o.customer_id "
+                    "WHERE o.status = ?",
+                    parameters=("paid",),
+                )
+                rows = await cursor.fetchall()
+
+        ``tables`` must be a tuple of non-empty strings; an empty tuple is
+        valid and permits only queries that read no tables (such as
+        ``SELECT 1``).  Any other shape raises :class:`ValueError`.  After the
+        context exits, the reader and its cursors raise :class:`RuntimeError`.
+
+        :param tables: Fixed tuple of allowed ``main`` ordinary table names,
+            matched case-sensitively against the names in ``sqlite_master``.
+        """
+        return ReadScope(self, tables)
 
     async def iterdump(self) -> AsyncIterator[str]:
         """
