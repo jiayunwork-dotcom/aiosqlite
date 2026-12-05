@@ -14,6 +14,28 @@ class Cursor:
         self.iter_chunk_size = conn._iter_chunk_size
         self._conn = conn
         self._cursor = cursor
+        # Snapshot generation of the connection this cursor was created
+        # against.  A successful ``Connection.backup(..., replace_snapshot=True)``
+        # publish advances the generation, after which every fetch on a
+        # pre-swap cursor fails with ``RuntimeError`` even if rows were
+        # already buffered by the async iterator.
+        self._snapshot_epoch = conn._snapshot_epoch
+
+    def _ensure_current_snapshot(self) -> None:
+        """Raise ``RuntimeError`` if the backing snapshot was replaced."""
+        if self._snapshot_epoch != self._conn._snapshot_epoch:
+            raise RuntimeError(
+                "cursor was created before the connection's database snapshot "
+                "was replaced by a refreshed backup; it can no longer read rows"
+            )
+
+    def _ensure_row_visible(self) -> None:
+        """Check that the next iterated row may still be delivered.
+
+        Subclasses (e.g. the materialized read-scope cursor) may tighten this
+        to also cover their own invalidation state.
+        """
+        self._ensure_current_snapshot()
 
     def __aiter__(self) -> AsyncIterator[sqlite3.Row]:
         """The cursor proxy is also an async iterator."""
@@ -21,10 +43,15 @@ class Cursor:
 
     async def _fetch_chunked(self):
         while True:
+            self._ensure_row_visible()
             rows = await self.fetchmany(self.iter_chunk_size)
             if not rows:
                 return
             for row in rows:
+                # Re-check before every delivered row so a swap (or scope
+                # exit) that lands while a chunk is buffered still
+                # invalidates the next row, including one already prefetched.
+                self._ensure_row_visible()
                 yield row
 
     async def _execute(self, fn, *args, **kwargs):
@@ -54,10 +81,12 @@ class Cursor:
 
     async def fetchone(self) -> Optional[sqlite3.Row]:
         """Fetch a single row."""
+        self._ensure_current_snapshot()
         return await self._execute(self._cursor.fetchone)
 
     async def fetchmany(self, size: Optional[int] = None) -> Iterable[sqlite3.Row]:
         """Fetch up to `cursor.arraysize` number of rows."""
+        self._ensure_current_snapshot()
         args: tuple[int, ...] = ()
         if size is not None:
             args = (size,)
@@ -65,6 +94,7 @@ class Cursor:
 
     async def fetchall(self) -> Iterable[sqlite3.Row]:
         """Fetch all remaining rows."""
+        self._ensure_current_snapshot()
         return await self._execute(self._cursor.fetchall)
 
     async def close(self) -> None:

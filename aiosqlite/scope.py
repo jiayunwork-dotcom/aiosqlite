@@ -271,8 +271,18 @@ class ReadCursor(Cursor):
         self._close_started = False
 
     def _ensure_available(self) -> None:
-        if self._invalid or not self._scope.active:
+        if (
+            self._invalid
+            or not self._scope.active
+            or self._snapshot_epoch != self._conn._snapshot_epoch
+        ):
             raise RuntimeError("read scope cursor is no longer available")
+
+    def _ensure_row_visible(self) -> None:
+        # Async iteration delivers buffered snapshot rows one at a time; apply
+        # the full availability gate before each row, not only at chunk
+        # boundaries.
+        self._ensure_available()
 
     def _invalidate(self) -> None:
         """Drop the buffered snapshot when the owning scope exits."""

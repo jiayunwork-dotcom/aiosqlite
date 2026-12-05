@@ -6,6 +6,7 @@ Core implementation of aiosqlite proxies
 """
 
 import asyncio
+import contextlib
 import logging
 import sqlite3
 from collections.abc import AsyncIterator, Generator, Iterable
@@ -46,6 +47,12 @@ _STOP_RUNNING_SENTINEL = object()
 _TxQueue = SimpleQueue[tuple[Optional[asyncio.Future], Callable[[], Any]]]
 
 
+def _close_connection_quietly(conn: sqlite3.Connection) -> None:
+    """Close a throwaway staging connection, never raising from cleanup."""
+    with contextlib.suppress(sqlite3.Error):
+        conn.close()
+
+
 def _connection_worker_thread(tx: _TxQueue):
     """
     Execute function calls on a separate thread.
@@ -82,6 +89,7 @@ class Connection:
         connector: Callable[[], sqlite3.Connection],
         iter_chunk_size: int,
         loop: Optional[asyncio.AbstractEventLoop] = None,
+        refreshable: bool = False,
     ) -> None:
         self._running = True
         self._connection: Optional[sqlite3.Connection] = None
@@ -92,12 +100,27 @@ class Connection:
         # Most recent authorizer installed through set_authorizer(); scope
         # queries compose their own gate with this callback per execution.
         self._authorizer: Optional[AuthorizerCallback] = None
+        # True only for connections created with
+        # ``aiosqlite.connect(..., refreshable=True)``; such a connection may
+        # be the target of an atomic replace-snapshot backup refresh.
+        self._refreshable = refreshable
+        # Bumped on every successful replace-snapshot publish.  Cursors record
+        # the generation they were created against and refuse all fetches
+        # once it changes, so pre-swap cursors can no longer read old rows.
+        self._snapshot_epoch = 0
+        # Guards against concurrent refreshes targeting this connection.
+        self._refresh_in_progress = False
 
         if loop is not None:
             warn(
                 "aiosqlite.Connection no longer uses the `loop` parameter",
                 DeprecationWarning,
             )
+
+    @property
+    def refreshable(self) -> bool:
+        """``True`` if this connection may be atomically refreshed by backup."""
+        return self._refreshable
 
     def __del__(self):
         if self._connection is None:
@@ -473,17 +496,44 @@ class Connection:
         progress: Optional[Callable[[int, int, int], None]] = None,
         name: str = "main",
         sleep: float = 0.250,
+        replace_snapshot: bool = False,
     ) -> None:
         """
         Make a backup of the current database to the target database.
 
         Takes either a standard sqlite3 or aiosqlite Connection object as the target.
-        """
-        if isinstance(target, Connection):
-            target = target._conn
 
-        await self._execute(
-            self._conn.backup,
+        With ``replace_snapshot=True`` the backup runs in *refresh mode*: the
+        source database is first copied into a private staging database while
+        the target keeps serving its current snapshot, and the target's live
+        database is then switched over atomically at publish time.  The target
+        must be an :class:`Connection` created with
+        ``aiosqlite.connect(":memory:", refreshable=True)``, ``name`` must be
+        ``"main"`` and source and target must be distinct open connections.
+
+        A refresh that fails before publish (uncommitted transactions, a
+        concurrent refresh, cancellation, a closed target or a progress
+        callback error) leaves the target's data and cursors untouched.  After
+        a successful publish every cursor created on the target beforehand
+        raises :class:`RuntimeError` on fetch, while new queries read the
+        refreshed database and connection settings such as ``row_factory``
+        and the installed authorizer keep working.
+        """
+        if not replace_snapshot:
+            if isinstance(target, Connection):
+                target = target._conn
+
+            await self._execute(
+                self._conn.backup,
+                target,
+                pages=pages,
+                progress=progress,
+                name=name,
+                sleep=sleep,
+            )
+            return
+
+        await self._backup_replace_snapshot(
             target,
             pages=pages,
             progress=progress,
@@ -491,15 +541,182 @@ class Connection:
             sleep=sleep,
         )
 
+    async def _backup_replace_snapshot(
+        self,
+        target: Union["Connection", sqlite3.Connection],
+        *,
+        pages: int,
+        progress: Optional[Callable[[int, int, int], None]],
+        name: str,
+        sleep: float,
+    ) -> None:
+        """Staged copy followed by an atomic whole-database publish."""
+        if name != "main":
+            raise ValueError(
+                "replace_snapshot refresh only supports name='main', "
+                f"got name={name!r}"
+            )
+
+        if not isinstance(target, Connection):
+            raise ValueError(
+                "replace_snapshot refresh requires an open aiosqlite.Connection "
+                "target created with aiosqlite.connect(..., refreshable=True); "
+                f"got {type(target).__name__!r}"
+            )
+
+        if target is self:
+            raise ValueError(
+                "replace_snapshot refresh requires distinct source and target "
+                "connections"
+            )
+
+        if not target._refreshable:
+            raise ValueError(
+                "replace_snapshot refresh target must be created with "
+                "aiosqlite.connect(':memory:', refreshable=True)"
+            )
+
+        if self._connection is None or not self._running:
+            raise ValueError("source connection is not open")
+
+        if target._connection is None or not target._running:
+            raise ValueError("target connection is not open")
+
+        if target._refresh_in_progress:
+            raise RuntimeError(
+                "target connection already has a snapshot refresh in progress"
+            )
+
+        # Claim the target before any await so concurrent callers see the
+        # refresh even if their coroutine is scheduled later.
+        target._refresh_in_progress = True
+
+        # Private staging database.  check_same_thread=False because the copy
+        # is driven by the source worker thread while the publish job runs on
+        # the target worker thread; all access is ordered through the worker
+        # queues and the copy future.
+        staging = sqlite3.connect(":memory:", check_same_thread=False)
+        published = False
+
+        try:
+            def copy_job() -> None:
+                source_conn = self._connection
+                assert source_conn is not None
+
+                # The backup would otherwise copy a mix of committed and
+                # uncommitted pages; refuse instead of publishing a partial
+                # audit snapshot.  This runs on the source worker, after all
+                # previously queued source operations have completed.
+                if source_conn.in_transaction:
+                    raise RuntimeError(
+                        "cannot refresh the target snapshot while the source "
+                        "connection has an uncommitted transaction; commit or "
+                        "roll back before calling backup()"
+                    )
+
+                source_conn.backup(
+                    staging,
+                    pages=pages,
+                    progress=progress,
+                    name=name,
+                    sleep=sleep,
+                )
+
+            # The copy runs on the source's worker thread.  The target has its
+            # own worker and live connection, so queries against the old
+            # snapshot keep working here even when ``progress`` blocks.
+            await self._execute(copy_job)
+
+            if target._connection is None or not target._running:
+                raise RuntimeError(
+                    "target connection was closed before the refreshed "
+                    "snapshot could be published"
+                )
+
+            def publish_job() -> None:
+                old_conn = target._connection
+                if old_conn is None or not target._running:
+                    raise RuntimeError(
+                        "target connection is closed; cannot publish the "
+                        "refreshed snapshot"
+                    )
+
+                try:
+                    target_tx_open = old_conn.in_transaction
+                except sqlite3.Error as exc:
+                    # The target may have been closed by a concurrent close()
+                    # job just before this publish job ran on the worker.
+                    raise RuntimeError(
+                        "target connection is no longer usable; cannot publish "
+                        "the refreshed snapshot"
+                    ) from exc
+
+                # Publishing over a connection with an open transaction would
+                # split the target's view; reject without touching the live
+                # database or invalidating any cursor.
+                if target_tx_open:
+                    raise RuntimeError(
+                        "cannot publish the refreshed snapshot while the "
+                        "target connection has an uncommitted transaction; "
+                        "commit or roll back the target transaction first"
+                    )
+
+                # Carry connection-level settings onto the new raw connection
+                # so the target's existing configuration keeps applying to
+                # queries served from the refreshed database.
+                staging.row_factory = old_conn.row_factory
+                with contextlib.suppress(Exception):
+                    staging.text_factory = old_conn.text_factory
+                with contextlib.suppress(Exception):
+                    staging.isolation_level = old_conn.isolation_level
+                # The cached callback is the same object installed through
+                # Connection.set_authorizer(); None clears the gate.
+                staging.set_authorizer(target._authorizer)  # type: ignore[arg-type]
+
+                # Atomic switch: every subsequent job on the target worker uses
+                # the staging connection, and the generation bump invalidates
+                # every cursor created against the previous snapshot.
+                target._connection = staging
+                target._snapshot_epoch += 1
+
+                # The previous raw connection is intentionally not closed
+                # here: pre-swap cursors must remain closeable and their
+                # underlying cursors are still valid until released.  It is
+                # closed by sqlite3 when the detached connection and its
+                # cursors are garbage collected (or via explicit cursor
+                # close() calls).
+
+            await target._execute(publish_job)
+            published = True
+            return None
+
+        finally:
+            target._refresh_in_progress = False
+            if not published:
+                # The copy job may still be executing on the source worker when
+                # the awaiter was cancelled or the copy raised.  Queue the
+                # staging cleanup behind that job on the same worker queue so
+                # the temporary connection is closed only after the backup is
+                # done with it.
+                self._tx.put_nowait(
+                    (None, partial(_close_connection_quietly, staging))
+                )
+
 
 def connect(
     database: Union[str, Path],
     *,
     iter_chunk_size=64,
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    refreshable: bool = False,
     **kwargs: Any,
 ) -> Connection:
-    """Create and return a connection proxy to the sqlite database."""
+    """Create and return a connection proxy to the sqlite database.
+
+    Set ``refreshable=True`` for an in-memory target that will receive
+    atomic snapshot refreshes via
+    :meth:`Connection.backup` with ``replace_snapshot=True``.
+    """
 
     if loop is not None:
         warn(
@@ -517,4 +734,4 @@ def connect(
 
         return sqlite3.connect(loc, **kwargs)
 
-    return Connection(connector, iter_chunk_size)
+    return Connection(connector, iter_chunk_size, refreshable=refreshable)

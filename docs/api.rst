@@ -85,6 +85,93 @@ calls.
 .. autoclass:: aiosqlite.scope.ReadCursor
     :special-members: __aiter__, __aenter__, __aexit__
 
+Refreshable snapshots
+---------------------
+
+.. versionadded:: 0.23
+
+A long-lived in-memory connection can serve queryers while an audit process
+replaces its contents with a sanitized database.  Open the serving target
+with ``refreshable=True`` and refresh it from the sanitized source with
+:meth:`Connection.backup` using ``replace_snapshot=True``:
+
+.. code-block:: python
+
+    import asyncio
+    import aiosqlite
+
+    async def audit_refresh(sanitized_path: str) -> None:
+        # The sanitized database prepared by the audit pipeline.
+        source = await aiosqlite.connect(sanitized_path)
+        # The in-memory copy handed to queryers; it keeps serving the old
+        # snapshot until the refresh is published.
+        target = await aiosqlite.connect(":memory:", refreshable=True)
+
+        def progress(status, remaining, total):
+            print(f"backup pages: status={status} remaining={remaining} total={total}")
+
+        # pages and progress are optional; name must stay "main".
+        await source.backup(
+            target,
+            replace_snapshot=True,
+            pages=1,
+            progress=progress,
+        )
+
+        await source.close()
+
+``progress`` is the usual sqlite3 backup callback, invoked as
+``progress(status, remaining, total)`` on the source connection's worker
+thread.  It may block (for example on a threading event used to throttle or
+observe the copy): the target has its own worker thread and connection, so
+queries against the old snapshot keep working while the copy is in progress.
+
+The copy is first written to a private staging database.  Only after the
+backup completes does the refresh publish, switching the target's live
+database over in one step; a successful refresh returns ``None`` and every
+new query on the target reads the new database.  Settings on the target
+connection such as ``row_factory`` and the callback installed with
+:meth:`Connection.set_authorizer` are carried onto the published database and
+keep applying, including through :meth:`Connection.read_scope` queries.
+
+Cursors created on the target before a successful publish — ordinary
+:class:`Cursor` objects as well as :class:`ReadCursor` objects from
+:meth:`Connection.read_scope` — are invalidated by the switch.  They can
+still be ``await closed()``, but ``fetchone()``, ``fetchmany()`` and
+``fetchall()`` raise :class:`RuntimeError`, as does taking the next row from
+an async iteration, even when the next row was already prefetched into the
+cursor's chunk buffer.  A scope that remains open can still run new queries,
+which are served from the refreshed snapshot.
+
+The new mode has strict preconditions; violations raise :class:`ValueError`:
+
+- ``name`` must be ``"main"`` (the default);
+- the target must be an open :class:`Connection` created with
+  ``aiosqlite.connect(":memory:", refreshable=True)`` (a plain connection or
+  a raw :mod:`sqlite3` connection is rejected);
+- the source and target must be distinct, open aiosqlite connections.
+
+The following situations raise :class:`RuntimeError` and leave the target's
+data and existing cursors unchanged:
+
+- the source has an uncommitted transaction when the copy starts;
+- the target has an uncommitted transaction at publish time;
+- the same target already has a refresh in progress (a concurrent second
+  refresh is rejected immediately);
+- the target connection has been closed before publish (the refresh raises
+  :class:`RuntimeError`).
+
+If the refresh task is cancelled before publish, the awaiter receives
+:class:`asyncio.CancelledError`; no switch occurs.  If the ``progress``
+callback raises and the refresh was not cancelled and the target is still
+open, that exception propagates unchanged to the caller.  Any refresh that
+does not reach a successful publish never modifies the target's data and
+never invalidates its cursors; a later refresh can still succeed.
+
+Ordinary ``Connection.backup()`` calls without ``replace_snapshot=True``
+(including backups into raw :mod:`sqlite3` connections) keep the historical
+direct-copy behavior unchanged.
+
 Errors
 ------
 
